@@ -84,7 +84,7 @@ func ParseRequestParam(r *http.Request) *RequestParam {
 	p.bucket = p.vars[ContextKeyBucket]
 	p.object = p.vars[ContextKeyObject]
 	p.accessKey = p.vars[ContextKeyAccessKey]
-	p.sourceIP = getRequestIP(r)
+	p.sourceIP = getRequestPeerIP(r)
 	if len(p.bucket) > 0 {
 		p.resource = p.bucket
 		if len(p.object) > 0 {
