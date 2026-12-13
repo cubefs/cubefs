@@ -16,9 +16,14 @@ package datanode
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -26,6 +31,7 @@ import (
 	"github.com/cubefs/cubefs/datanode/repl"
 	"github.com/cubefs/cubefs/datanode/storage"
 	"github.com/cubefs/cubefs/proto"
+	masterSDK "github.com/cubefs/cubefs/sdk/master"
 	"github.com/cubefs/cubefs/util"
 	"github.com/cubefs/cubefs/util/atomicutil"
 	"github.com/stretchr/testify/require"
@@ -387,5 +393,166 @@ func TestReloadDisk(t *testing.T) {
 		dn.handlePacketToReloadDisk(p)
 		require.Equal(t, proto.OpIntraGroupNetErr, p.ResultCode)
 		require.Contains(t, string(p.Data), "not lost")
+	})
+}
+
+func TestLoadDataPartition(t *testing.T) {
+	type callbackResult struct {
+		task proto.AdminTask
+		err  error
+	}
+	callbackCh := make(chan callbackResult, 8)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var cbErr error
+		var task proto.AdminTask
+		if r.Method != http.MethodPost || r.URL.Path != proto.GetDataNodeTaskResponse {
+			cbErr = fmt.Errorf("unexpected Master callback request: %s %s", r.Method, r.URL.Path)
+			http.Error(w, cbErr.Error(), http.StatusBadRequest)
+			callbackCh <- callbackResult{err: cbErr}
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			cbErr = fmt.Errorf("read callback body failed: %w", err)
+			http.Error(w, cbErr.Error(), http.StatusBadRequest)
+			callbackCh <- callbackResult{err: cbErr}
+			return
+		}
+		resp := &proto.LoadDataPartitionResponse{}
+		task = proto.AdminTask{Response: resp}
+		if err = json.Unmarshal(body, &task); err != nil {
+			cbErr = fmt.Errorf("unmarshal callback body failed: %w (body=%s)", err, string(body))
+			http.Error(w, cbErr.Error(), http.StatusBadRequest)
+			callbackCh <- callbackResult{err: cbErr}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"code":0,"msg":"success"}`))
+		callbackCh <- callbackResult{task: task}
+	}))
+	defer ts.Close()
+
+	oldMasterClient := MasterClient
+	mc := masterSDK.NewMasterCLientWithResolver([]string{strings.TrimPrefix(ts.URL, "http://")}, false, 1)
+	require.NotNil(t, mc)
+	mc.SetTransport(ts.Client().Transport)
+	require.NoError(t, mc.Start())
+	MasterClient = mc
+	defer func() {
+		mc.Stop()
+		MasterClient = oldMasterClient
+	}()
+
+	dn := newDataNodeForOperatorTest(t)
+	defer close(dn.space.stopC)
+	dp := &DataPartition{
+		partitionID:     100,
+		partitionStatus: proto.ReadWrite,
+		used:            1024,
+	}
+	dn.space.partitionMutex.Lock()
+	dn.space.partitions[dp.partitionID] = dp
+	dn.space.partitionMutex.Unlock()
+
+	invalidCases := []struct {
+		name string
+		data []byte
+	}{
+		{
+			name: "malformed outer json",
+			data: []byte("{invalid json"),
+		},
+		{
+			name: "incorrect opcode",
+			data: newPacketForTest(&proto.AdminTask{
+				OpCode:  proto.OpDeleteDataPartition,
+				Request: &proto.LoadDataPartitionRequest{PartitionId: 100},
+			}).Data,
+		},
+		{
+			name: "invalid inner request type",
+			data: newPacketForTest(&proto.AdminTask{
+				OpCode:  proto.OpLoadDataPartition,
+				Request: "not-an-object",
+			}).Data,
+		},
+		{
+			name: "nil inner request",
+			data: newPacketForTest(&proto.AdminTask{
+				OpCode:  proto.OpLoadDataPartition,
+				Request: nil,
+			}).Data,
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &repl.Packet{
+				Packet: proto.Packet{
+					Opcode: proto.OpLoadDataPartition,
+					Data:   tc.data,
+				},
+			}
+			dn.handlePacketToLoadDataPartition(p)
+			require.Equal(t, proto.OpIntraGroupNetErr, p.ResultCode)
+			require.Contains(t, string(p.Data), ActionLoadDataPartition)
+			select {
+			case got := <-callbackCh:
+				t.Fatalf("unexpected Master callback for %s: task=%+v err=%v", tc.name, got.task, got.err)
+			case <-time.After(150 * time.Millisecond):
+			}
+		})
+	}
+
+	t.Run("valid request existing partition", func(t *testing.T) {
+		p := newPacketForTest(&proto.AdminTask{
+			ID:      "load-dp-100",
+			OpCode:  proto.OpLoadDataPartition,
+			Request: &proto.LoadDataPartitionRequest{PartitionId: 100},
+		})
+		p.Opcode = proto.OpLoadDataPartition
+		dn.handlePacketToLoadDataPartition(p)
+		require.Equal(t, proto.OpOk, p.ResultCode)
+		require.Empty(t, p.Data)
+
+		select {
+		case got := <-callbackCh:
+			require.NoError(t, got.err)
+			require.Equal(t, "load-dp-100", got.task.ID)
+			resp, ok := got.task.Response.(*proto.LoadDataPartitionResponse)
+			require.True(t, ok)
+			require.EqualValues(t, proto.TaskSucceeds, resp.Status)
+			require.Equal(t, uint64(100), resp.PartitionId)
+			require.Equal(t, uint64(1024), resp.Used)
+			require.Equal(t, proto.ReadWrite, resp.PartitionStatus)
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for Master callback on valid load request")
+		}
+	})
+
+	t.Run("valid request missing partition", func(t *testing.T) {
+		p := newPacketForTest(&proto.AdminTask{
+			ID:      "load-dp-999",
+			OpCode:  proto.OpLoadDataPartition,
+			Request: &proto.LoadDataPartitionRequest{PartitionId: 999},
+		})
+		p.Opcode = proto.OpLoadDataPartition
+		dn.handlePacketToLoadDataPartition(p)
+		require.Equal(t, proto.OpOk, p.ResultCode)
+		require.Empty(t, p.Data)
+
+		select {
+		case got := <-callbackCh:
+			require.NoError(t, got.err)
+			require.Equal(t, "load-dp-999", got.task.ID)
+			resp, ok := got.task.Response.(*proto.LoadDataPartitionResponse)
+			require.True(t, ok)
+			require.EqualValues(t, proto.TaskFailed, resp.Status)
+			require.Equal(t, uint64(999), resp.PartitionId)
+			require.Contains(t, resp.Result, "not found")
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for Master callback on missing partition load request")
+		}
 	})
 }
