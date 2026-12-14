@@ -171,6 +171,16 @@ func transferError(key string, err error) Error {
 	return ossError
 }
 
+// get the IP address of the peer that opened the connection, for use in
+// authorization decisions. The X-Real-Ip and X-Forwarded-For headers are set by
+// the caller, so they cannot be used to decide whether a request is allowed.
+func getRequestPeerIP(r *http.Request) string {
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
 // get request remote IP
 func getRequestIP(r *http.Request) string {
 	IPAddress := r.Header.Get("X-Real-Ip")
