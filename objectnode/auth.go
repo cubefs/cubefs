@@ -310,6 +310,7 @@ func getSecurityToken(r *http.Request) string {
 	if !isFormUpload {
 		return ""
 	}
-	// ParseMultipartForm is assumed to have been called
-	return r.Form.Get(XAmzSecurityToken)
+	// ParseMultipartForm is assumed to have been called, it canonicalizes the
+	// form field names to lower case
+	return r.Form.Get(strings.ToLower(XAmzSecurityToken))
 }

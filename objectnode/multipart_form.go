@@ -171,7 +171,11 @@ func (fr *formReader) readForm() (file io.ReadCloser, form *multipart.Form, err 
 			return nil, nil, err
 		}
 
-		name := p.FormName()
+		// form field names are matched case-insensitively when they are read
+		// back, so they are canonicalized here: two names that differ only in
+		// case would otherwise be two separate map keys and every later lookup
+		// would pick one of them at random
+		name := strings.ToLower(p.FormName())
 		if name == "" {
 			continue
 		}
