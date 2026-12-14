@@ -112,3 +112,28 @@ func TestFormRequest(t *testing.T) {
 	fb, _ = io.ReadAll(f)
 	require.Equal(t, fileData, string(fb))
 }
+
+func TestFormRequestFieldNameCase(t *testing.T) {
+	b := bytes.NewBuffer(nil)
+	w := multipart.NewWriter(b)
+	w.WriteField("Policy", "signed")
+	w.WriteField("policy", "forged")
+	w.CreateFormFile("file", "file.data")
+	w.Close()
+
+	req, _ := http.NewRequest("POST", "https://cubefs.com/bucket", b)
+	req.Header.Set("Content-Type", w.FormDataContentType())
+	formReq := NewFormRequest(req)
+	require.NoError(t, formReq.ParseMultipartForm())
+
+	// field names that differ only in case must collapse into one field,
+	// otherwise every case-insensitive lookup picks one of them at random
+	require.Len(t, formReq.MultipartForm.Value, 2)
+	require.Equal(t, []string{"signed", "forged"}, formReq.MultipartForm.Value["policy"])
+
+	auth := &FormAuth{request: req}
+	for i := 0; i < 100; i++ {
+		require.Equal(t, "signed", formReq.MultipartFormValue("policy"))
+		require.Equal(t, "signed", auth.FromMultipartForm("Policy"))
+	}
+}
