@@ -723,34 +723,41 @@ func (s *DataNode) handlePacketToLoadDataPartition(p *repl.Packet) {
 			p.PacketOkReply()
 		}
 	}()
-	err = json.Unmarshal(p.Data, task)
-	p.PacketOkReply()
-	go s.asyncLoadDataPartition(task)
+	if err = json.Unmarshal(p.Data, task); err != nil {
+		return
+	}
+	if task.OpCode != proto.OpLoadDataPartition {
+		err = fmt.Errorf("illegal opcode %v", task.OpCode)
+		return
+	}
+	if task.Request == nil {
+		err = fmt.Errorf("load data partition request is nil")
+		return
+	}
+	bytes, err := json.Marshal(task.Request)
+	if err != nil {
+		return
+	}
+	request := &proto.LoadDataPartitionRequest{}
+	if err = json.Unmarshal(bytes, request); err != nil {
+		return
+	}
+	go s.asyncLoadDataPartition(task, request)
 }
 
-func (s *DataNode) asyncLoadDataPartition(task *proto.AdminTask) {
+func (s *DataNode) asyncLoadDataPartition(task *proto.AdminTask, request *proto.LoadDataPartitionRequest) {
 	var err error
-	request := &proto.LoadDataPartitionRequest{}
 	response := &proto.LoadDataPartitionResponse{}
-	if task.OpCode == proto.OpLoadDataPartition {
-		bytes, _ := json.Marshal(task.Request)
-		json.Unmarshal(bytes, request)
-		dp := s.space.Partition(request.PartitionId)
-		if dp == nil {
-			response.Status = proto.TaskFailed
-			response.PartitionId = uint64(request.PartitionId)
-			err = fmt.Errorf(fmt.Sprintf("DataPartition(%v) not found", request.PartitionId))
-			response.Result = err.Error()
-		} else {
-			response = dp.Load()
-			response.PartitionId = uint64(request.PartitionId)
-			response.Status = proto.TaskSucceeds
-		}
-	} else {
-		response.PartitionId = uint64(request.PartitionId)
+	dp := s.space.Partition(request.PartitionId)
+	if dp == nil {
 		response.Status = proto.TaskFailed
-		err = fmt.Errorf("illegal opcode")
+		response.PartitionId = uint64(request.PartitionId)
+		err = fmt.Errorf("DataPartition(%v) not found", request.PartitionId)
 		response.Result = err.Error()
+	} else {
+		response = dp.Load()
+		response.PartitionId = uint64(request.PartitionId)
+		response.Status = proto.TaskSucceeds
 	}
 	task.Response = response
 	if err = MasterClient.NodeAPI().ResponseDataNodeTask(task); err != nil {
