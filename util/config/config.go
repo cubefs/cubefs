@@ -252,18 +252,27 @@ func (c *Config) GetIntWithDefault(key string, defaultVal int) int {
 
 // GetSlice returns an array for the config key.
 func (c *Config) GetSlice(key string) []interface{} {
-	result, present := c.data[key]
+	x, present := c.data[key]
 	if !present {
 		return []interface{}(nil)
 	}
-	return result.([]interface{})
+	if result, isSlice := x.([]interface{}); isSlice {
+		return result
+	}
+	return []interface{}(nil)
 }
 
+// GetStringSlice returns a string array for the config key.
+// It returns an empty array if the value is not an array of strings.
 func (c *Config) GetStringSlice(key string) []string {
 	s := c.GetSlice(key)
 	result := make([]string, 0, len(s))
 	for _, item := range s {
-		result = append(result, item.(string))
+		str, isString := item.(string)
+		if !isString {
+			return []string{}
+		}
+		result = append(result, str)
 	}
 	return result
 }
