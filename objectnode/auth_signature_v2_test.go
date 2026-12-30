@@ -64,6 +64,31 @@ func TestCanonicalizedResourceQueryV2(t *testing.T) {
 	require.Equal(t, "/awsexamplebucket1/", canonicalizedResource)
 }
 
+func TestCanonicalizedResourceQueryV2Subresource(t *testing.T) {
+	wildcards, err := NewWildcards([]string{"s3.us-west-1.amazonaws.com"})
+	require.NoError(t, err)
+
+	// every subresource the router dispatches on has to reach the canonicalized
+	// resource, otherwise one signature authorizes several different operations
+	for _, subresource := range []string{
+		"acl", "cors", "delete", "encryption", "legal-hold", "lifecycle", "location",
+		"object-lock", "policy", "policyStatus", "publicAccessBlock", "replication",
+		"requestPayment", "restore", "retention", "tagging", "torrent", "uploads",
+		"versioning", "versions", "website", "xattr",
+	} {
+		request := httptest.NewRequest("PUT", "https://awsexamplebucket1.s3.us-west-1.amazonaws.com/photos/puppy.jpg?"+subresource, nil)
+		resource := buildCanonicalizedResourceV2(request, wildcards)
+		require.Equal(t, "/awsexamplebucket1/photos/puppy.jpg?"+subresource,
+			buildCanonicalizedResourceQueryV2(resource, request.URL.Query()))
+	}
+
+	// the xattr name picks which attribute is read or removed
+	request := httptest.NewRequest("DELETE", "https://awsexamplebucket1.s3.us-west-1.amazonaws.com/photos/puppy.jpg?xattr&key=oss%3Alock", nil)
+	resource := buildCanonicalizedResourceV2(request, wildcards)
+	require.Equal(t, "/awsexamplebucket1/photos/puppy.jpg?key=oss:lock&xattr",
+		buildCanonicalizedResourceQueryV2(resource, request.URL.Query()))
+}
+
 func TestCanonicalizedAmzHeadersV2(t *testing.T) {
 	request := httptest.NewRequest("GET", "https://awsexamplebucket1.s3.us-west-1.amazonaws.com/photos/puppy.jpg", nil)
 	// case-insensitive
