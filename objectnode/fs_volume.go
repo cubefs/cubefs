@@ -127,11 +127,20 @@ type ListFilesV2Result struct {
 	CommonPrefixes []string
 }
 
+type listMeta interface {
+	Lookup_ll(parentID uint64, name string) (inode uint64, mode uint32, err error)
+	ReadDirLimit_ll(parentID uint64, from string, limit uint64) ([]proto.Dentry, error)
+	BatchInodeGet(inodes []uint64) []*proto.InodeInfo
+	BatchGetXAttr(inodes []uint64, keys []string) ([]*proto.XAttrInfo, error)
+	XAttrSet_ll(inode uint64, name, value []byte) error
+}
+
 // Volume is a high-level encapsulation of meta sdk and data sdk methods.
 // A high-level approach that exposes the semantics of object storage to the outside world.
 // Volume escapes high-level object storage semantics to low-level POSIX semantics.
 type Volume struct {
 	mw         *meta.MetaWrapper
+	listMeta   listMeta
 	ec         *stream.ExtentClient
 	mc         *master.MasterClient
 	store      Store // Storage for ACP management
@@ -148,6 +157,13 @@ type Volume struct {
 	closeCh   chan struct{}
 
 	onAsyncTaskError AsyncTaskErrorFunc
+}
+
+func (v *Volume) getListMeta() listMeta {
+	if v.listMeta != nil {
+		return v.listMeta
+	}
+	return v.mw
 }
 
 func (v *Volume) GetOwner() string {
@@ -562,6 +578,9 @@ func (v *Volume) ListFilesV1(opt *ListFilesV1Option) (result *ListFilesV1Result,
 	result.Files = infos
 	if len(nextMarker) > 0 {
 		result.Truncated = true
+		if len(prefixes) == 0 && len(infos) > 0 {
+			result.NextMarker = infos[len(infos)-1].Path
+		}
 	}
 
 	return
@@ -597,6 +616,9 @@ func (v *Volume) ListFilesV2(opt *ListFilesV2Option) (result *ListFilesV2Result,
 	if nextMarker != "" {
 		result.Truncated = true
 		result.NextToken = nextMarker
+		if len(prefixes) == 0 && len(infos) > 0 {
+			result.NextToken = infos[len(infos)-1].Path
+		}
 	}
 	return
 }
@@ -2126,63 +2148,27 @@ func (v *Volume) lookupDirectories(dirs []string, autoCreate bool) (inode uint64
 func (v *Volume) listFilesV1(prefix, marker, delimiter string, maxKeys uint64, onlyObject bool) (infos []*FSFileInfo,
 	prefixes Prefixes, nextMarker string, err error,
 ) {
-	prefixMap := PrefixMap(make(map[string]struct{}))
-
-	parentId, dirs, err := v.findParentId(prefix)
-
-	// The method returns an ENOENT error, indicating that there
-	// are no files or directories matching the prefix.
-	if err == syscall.ENOENT {
-		return nil, nil, "", nil
-	}
-
-	// Errors other than ENOENT are unexpected errors, method stops and returns it to the caller.
-	if err != nil {
-		log.LogErrorf("listFilesV1: find parent ID fail, prefix(%v) marker(%v) err(%v)", prefix, marker, err)
-		return nil, nil, "", err
-	}
-
-	log.LogDebugf("listFilesV1: find parent ID, prefix(%v) marker(%v) delimiter(%v) parentId(%v) dirs(%v)",
-		prefix, marker, delimiter, parentId, len(dirs))
-
-	// Init the value that queried result count.
-	// Check this value when adding key to contents or common prefix,
-	// return if it reach to max keys
-	var rc uint64
-	// recursion scan
-	infos, prefixMap, nextMarker, _, err = v.recursiveScan(infos, prefixMap, parentId, maxKeys, maxKeys, rc, dirs,
-		prefix, marker, delimiter, onlyObject, true)
-	if err != nil {
-		log.LogErrorf("listFilesV1: volume list dir fail: Volume(%v) err(%v)", v.name, err)
-		return
-	}
-
-	// Supplementary file information, such as file modification time, MIME type, Etag information, etc.
-	if err = v.supplyListFileInfo(infos); err != nil {
-		log.LogDebugf("listFilesV1: supply list file info fail, err(%v)", err)
-		return
-	}
-
-	prefixes = prefixMap.Prefixes()
-
-	log.LogDebugf("listFilesV1: Volume list dir: Volume(%v) prefix(%v) marker(%v) delimiter(%v) maxKeys(%v) infos(%v) prefixes(%v) nextMarker(%v)",
-		v.name, prefix, marker, delimiter, maxKeys, len(infos), len(prefixes), nextMarker)
-
-	return
+	return v.listFiles(prefix, marker, delimiter, maxKeys, onlyObject)
 }
 
 func (v *Volume) listFilesV2(prefix, startAfter, contToken, delimiter string, maxKeys uint64) (infos []*FSFileInfo,
 	prefixes Prefixes, nextMarker string, err error,
 ) {
-	prefixMap := PrefixMap(make(map[string]struct{}))
-
-	var marker string
-	if startAfter != "" {
-		marker = startAfter
-	}
+	marker := startAfter
 	if contToken != "" {
 		marker = contToken
 	}
+	return v.listFiles(prefix, marker, delimiter, maxKeys, true)
+}
+
+func (v *Volume) listFiles(prefix, marker, delimiter string, maxKeys uint64, onlyObject bool) (infos []*FSFileInfo,
+	prefixes Prefixes, nextMarker string, err error,
+) {
+	if maxKeys == 0 {
+		return nil, nil, "", nil
+	}
+	prefixMap := PrefixMap(make(map[string]struct{}))
+
 	parentId, dirs, err := v.findParentId(prefix)
 
 	// The method returns an ENOENT error, indicating that there
@@ -2193,11 +2179,11 @@ func (v *Volume) listFilesV2(prefix, startAfter, contToken, delimiter string, ma
 
 	// Errors other than ENOENT are unexpected errors, method stops and returns it to the caller.
 	if err != nil {
-		log.LogErrorf("listFilesV2: find parent ID fail, prefix(%v) marker(%v) err(%v)", prefix, marker, err)
+		log.LogErrorf("listFiles: find parent ID fail, prefix(%v) marker(%v) err(%v)", prefix, marker, err)
 		return nil, nil, "", err
 	}
 
-	log.LogDebugf("listFilesV2: find parent ID, prefix(%v) marker(%v) delimiter(%v) parentId(%v) dirs(%v)",
+	log.LogDebugf("listFiles: find parent ID, prefix(%v) marker(%v) delimiter(%v) parentId(%v) dirs(%v)",
 		prefix, marker, delimiter, parentId, len(dirs))
 
 	// Init the value that queried result count.
@@ -2205,23 +2191,22 @@ func (v *Volume) listFilesV2(prefix, startAfter, contToken, delimiter string, ma
 	// return if it reach to max keys
 	var rc uint64
 	// recursion scan
-	infos, prefixMap, nextMarker, _, err = v.recursiveScan(infos, prefixMap, parentId, maxKeys, maxKeys, rc, dirs,
-		prefix, marker, delimiter, true, true)
+	infos, prefixMap, nextMarker, _, err = v.recursiveScan(infos, prefixMap, parentId, maxKeys, rc, dirs,
+		prefix, marker, delimiter, onlyObject)
 	if err != nil {
-		log.LogErrorf("listFilesV2: Volume list dir fail, Volume(%v) err(%v)", v.name, err)
+		log.LogErrorf("listFiles: volume list dir fail: Volume(%v) err(%v)", v.name, err)
 		return
 	}
 
 	// Supplementary file information, such as file modification time, MIME type, Etag information, etc.
-	err = v.supplyListFileInfo(infos)
-	if err != nil {
-		log.LogDebugf("listFilesV2: supply list file info fail, err(%v)", err)
+	if err = v.supplyListFileInfo(infos); err != nil {
+		log.LogDebugf("listFiles: supply list file info fail, err(%v)", err)
 		return
 	}
 
 	prefixes = prefixMap.Prefixes()
 
-	log.LogDebugf("listFilesV2: Volume list dir: Volume(%v) prefix(%v) marker(%v) delimiter(%v) maxKeys(%v) infos(%v) prefixes(%v), nextMarker(%v)",
+	log.LogDebugf("listFiles: Volume list dir: Volume(%v) prefix(%v) marker(%v) delimiter(%v) maxKeys(%v) infos(%v) prefixes(%v) nextMarker(%v)",
 		v.name, prefix, marker, delimiter, maxKeys, len(infos), len(prefixes), nextMarker)
 
 	return
@@ -2240,6 +2225,7 @@ func (v *Volume) findParentId(prefix string) (inode uint64, prefixDirs []string,
 	}
 
 	parentId := proto.RootIno
+	metaClient := v.getListMeta()
 	for index, dir := range dirs {
 
 		// Because lookup can only retrieve dentry whose name exactly matches,
@@ -2248,7 +2234,7 @@ func (v *Volume) findParentId(prefix string) (inode uint64, prefixDirs []string,
 			break
 		}
 
-		curIno, curMode, err := v.mw.Lookup_ll(parentId, dir)
+		curIno, curMode, err := metaClient.Lookup_ll(parentId, dir)
 
 		// If the part except the last part does not match exactly the same dentry, there is
 		// no path matching the path prefix. An ENOENT error is returned to the caller.
@@ -2275,12 +2261,43 @@ func (v *Volume) findParentId(prefix string) (inode uint64, prefixDirs []string,
 	return
 }
 
+func computeScanStart(dirs []string, currentPath, prefix, marker string) string {
+	// The "prefix" needs to be extracted as marker when it is larger than "marker".
+	// So extract prefixMarker in this layer.
+	prefixMarker := ""
+	if prefix != "" {
+		if len(dirs) == 0 {
+			prefixMarker = prefix
+		} else if strings.HasPrefix(prefix, currentPath) {
+			prefixMarker = strings.TrimPrefix(prefix, currentPath)
+		}
+	}
+
+	if marker == "" {
+		return prefixMarker
+	}
+
+	currentMarker := ""
+	markerNames := strings.Split(marker, pathSep)
+	if len(markerNames) > len(dirs) {
+		currentMarker = markerNames[len(dirs)]
+	}
+	if prefixMarker > currentMarker {
+		return prefixMarker
+	}
+	return currentMarker
+}
+
 // Recursive scan of the directory starting from the given parentID. Match files and directories
 // that match the prefix and delimiter criteria. Stop when the number of matches reaches a threshold
 // or all files and directories are scanned.
-func (v *Volume) recursiveScan(fileInfos []*FSFileInfo, prefixMap PrefixMap, parentId, maxKeys, readLimit, rc uint64, dirs []string,
-	prefix, marker, delimiter string, onlyObject, firstEnter bool,
+func (v *Volume) recursiveScan(fileInfos []*FSFileInfo, prefixMap PrefixMap, parentId, maxKeys, rc uint64, dirs []string,
+	prefix, marker, delimiter string, onlyObject bool,
 ) ([]*FSFileInfo, PrefixMap, string, uint64, error) {
+	if maxKeys == 0 {
+		return fileInfos, prefixMap, "", rc, nil
+	}
+
 	var err error
 	var nextMarker string
 	var lastKey string
@@ -2294,137 +2311,133 @@ func (v *Volume) recursiveScan(fileInfos []*FSFileInfo, prefixMap PrefixMap, par
 			currentPath, fileInfos, parentId, prefix, nextMarker, rc)
 	}()
 
-	// The "prefix" needs to be extracted as marker when it is larger than "marker".
-	// So extract prefixMarker in this layer.
-	prefixMarker := ""
-	if prefix != "" {
-		if len(dirs) == 0 {
-			prefixMarker = prefix
-		} else if strings.HasPrefix(prefix, currentPath) {
-			prefixMarker = strings.TrimPrefix(prefix, currentPath)
-		}
-	}
+	fromName := computeScanStart(dirs, currentPath, prefix, marker)
+	metaClient := v.getListMeta()
 
-	// To be sent in the readdirlimit request as a search start point.
-	fromName := ""
-	// Marker in this layer, shall be compared with prefixMarker to
-	// determine which one should be used as the search start point.
-	currentMarker := ""
-	if marker != "" {
-		markerNames := strings.Split(marker, pathSep)
-		if len(markerNames) > len(dirs) {
-			currentMarker = markerNames[len(dirs)]
+	for {
+		// Read enough entries for remaining capacity plus one extra to detect truncation.
+		// ReadDirLimit_ll is inclusive of fromName, so request one more when fromName != "".
+		readLimit := maxKeys - rc + 1
+		if fromName != "" {
+			readLimit++
 		}
-		if prefixMarker > currentMarker {
-			fromName = prefixMarker
-		} else {
-			fromName = currentMarker
-		}
-	} else if prefixMarker != "" {
-		fromName = prefixMarker
-	}
-
-	// During the process of scanning the child nodes of the current directory, there may be other
-	// parallel operations that may delete the current directory.
-	// If got the syscall.ENOENT error when invoke readdir, it means that the above situation has occurred.
-	// At this time, stops process and returns success.
-	var children []proto.Dentry
-
-readDir:
-	children, err = v.mw.ReadDirLimit_ll(parentId, fromName, readLimit+1) // one more for nextMarker
-	if err != nil && err != syscall.ENOENT {
-		return fileInfos, prefixMap, "", 0, err
-	}
-	if err == syscall.ENOENT {
-		return fileInfos, prefixMap, "", 0, nil
-	}
-
-	log.LogDebugf("recursiveScan read: currentPath(%v) parentId(%v) fromName(%v) maxKey(%v) readLimit(%v) children(%v)",
-		currentPath, parentId, fromName, maxKeys, readLimit, children)
-
-	for _, child := range children {
-		if child.Name == lastKey {
-			continue
-		}
-		path := strings.Join(append(dirs, child.Name), pathSep)
-		if os.FileMode(child.Type).IsDir() {
-			path += pathSep
-		}
-		if prefix != "" && !strings.HasPrefix(path, prefix) {
-			continue
+		if lastKey != "" && readLimit < 2 {
+			readLimit = 2
 		}
 
-		if marker != "" {
-			if !os.FileMode(child.Type).IsDir() && path < marker {
+		// During the process of scanning the child nodes of the current directory, there may be other
+		// parallel operations that may delete the current directory.
+		// If got the syscall.ENOENT error when invoke readdir, it means that the above situation has occurred.
+		// At this time, stops process and returns success.
+		children, readErr := metaClient.ReadDirLimit_ll(parentId, fromName, readLimit)
+		if readErr != nil && readErr != syscall.ENOENT {
+			return fileInfos, prefixMap, "", 0, readErr
+		}
+		if readErr == syscall.ENOENT {
+			return fileInfos, prefixMap, "", 0, nil
+		}
+
+		log.LogDebugf("recursiveScan read: currentPath(%v) parentId(%v) fromName(%v) maxKey(%v) readLimit(%v) children(%v)",
+			currentPath, parentId, fromName, maxKeys, readLimit, children)
+
+		for _, child := range children {
+			if lastKey != "" && child.Name <= lastKey {
 				continue
 			}
-			if os.FileMode(child.Type).IsDir() && strings.HasPrefix(marker, path) {
+			path := strings.Join(append(dirs, child.Name), pathSep)
+			if os.FileMode(child.Type).IsDir() {
+				path += pathSep
+			}
+			if prefix != "" && !strings.HasPrefix(path, prefix) {
+				continue
+			}
+
+			if marker != "" {
+				if !os.FileMode(child.Type).IsDir() && path < marker {
+					continue
+				}
+				if os.FileMode(child.Type).IsDir() && strings.HasPrefix(marker, path) {
+					fileInfos, prefixMap, nextMarker, rc, err = v.recursiveScan(fileInfos, prefixMap, child.Inode, maxKeys,
+						rc, append(dirs, child.Name), prefix, marker, delimiter, onlyObject)
+					if err != nil {
+						return fileInfos, prefixMap, nextMarker, rc, err
+					}
+					if rc >= maxKeys && nextMarker != "" {
+						return fileInfos, prefixMap, nextMarker, rc, nil
+					}
+					continue
+				}
+			}
+
+			if delimiter != "" {
+				nonPrefixPart := strings.Replace(path, prefix, "", 1)
+				if idx := strings.Index(nonPrefixPart, delimiter); idx >= 0 {
+					commonPrefix := prefix + util.SubString(nonPrefixPart, 0, idx) + delimiter
+					if prefixMap.contain(commonPrefix) {
+						if strings.HasPrefix(currentPath, commonPrefix) {
+							return fileInfos, prefixMap, "", rc, nil
+						}
+						continue
+					}
+					if rc >= maxKeys {
+						return fileInfos, prefixMap, commonPrefix, rc, nil
+					}
+					prefixMap.AddPrefix(commonPrefix)
+					rc++
+					if strings.HasPrefix(currentPath, commonPrefix) {
+						return fileInfos, prefixMap, "", rc, nil
+					}
+					continue
+				}
+			}
+
+			if onlyObject && os.FileMode(child.Type).IsRegular() || !onlyObject {
+				if rc >= maxKeys {
+					nextMarker = path
+					return fileInfos, prefixMap, nextMarker, rc, nil
+				}
+
+				fileInfo := &FSFileInfo{
+					Inode: child.Inode,
+					Path:  path,
+				}
+				if marker == "" || fileInfo.Path != marker {
+					fileInfos = append(fileInfos, fileInfo)
+					rc++
+				}
+			}
+
+			if os.FileMode(child.Type).IsDir() {
+				nextMarker = fmt.Sprintf("%v%v%v", currentPath, child.Name, pathSep)
 				fileInfos, prefixMap, nextMarker, rc, err = v.recursiveScan(fileInfos, prefixMap, child.Inode, maxKeys,
-					readLimit, rc, append(dirs, child.Name), prefix, marker, delimiter, onlyObject, false)
+					rc, append(dirs, child.Name), prefix, nextMarker, delimiter, onlyObject)
 				if err != nil {
 					return fileInfos, prefixMap, nextMarker, rc, err
 				}
 				if rc >= maxKeys && nextMarker != "" {
-					return fileInfos, prefixMap, nextMarker, rc, err
+					return fileInfos, prefixMap, nextMarker, rc, nil
 				}
-				continue
 			}
 		}
 
-		if delimiter != "" {
-			nonPrefixPart := strings.Replace(path, prefix, "", 1)
-			if idx := strings.Index(nonPrefixPart, delimiter); idx >= 0 {
-				commonPrefix := prefix + util.SubString(nonPrefixPart, 0, idx) + delimiter
-				if prefixMap.contain(commonPrefix) {
-					continue
-				}
-				if rc >= maxKeys {
-					return fileInfos, prefixMap, commonPrefix, rc, nil
-				}
-				prefixMap.AddPrefix(commonPrefix)
-				rc++
-				continue
-			}
+		if uint64(len(children)) < readLimit || rc > maxKeys {
+			break
 		}
-
-		if onlyObject && os.FileMode(child.Type).IsRegular() || !onlyObject {
-			if rc >= maxKeys {
-				nextMarker = path
-				return fileInfos, prefixMap, nextMarker, rc, nil
-			}
-
-			fileInfo := &FSFileInfo{
-				Inode: child.Inode,
-				Path:  path,
-			}
-			if marker == "" || marker != "" && fileInfo.Path != marker {
-				fileInfos = append(fileInfos, fileInfo)
-				rc++
-			}
+		lastChild := children[len(children)-1]
+		if lastKey != "" && lastChild.Name <= lastKey {
+			break
 		}
-
-		if os.FileMode(child.Type).IsDir() {
-			nextMarker = fmt.Sprintf("%v%v%v", currentPath, child.Name, pathSep)
-			fileInfos, prefixMap, nextMarker, rc, err = v.recursiveScan(fileInfos, prefixMap, child.Inode, maxKeys,
-				readLimit, rc, append(dirs, child.Name), prefix, nextMarker, delimiter, onlyObject, false)
-			if err != nil {
-				return fileInfos, prefixMap, nextMarker, rc, err
-			}
-			if rc >= maxKeys && nextMarker != "" {
-				return fileInfos, prefixMap, nextMarker, rc, err
-			}
+		lastKey = lastChild.Name
+		lastPath := strings.Join(append(dirs, lastKey), pathSep)
+		if os.FileMode(lastChild.Type).IsDir() {
+			lastPath += pathSep
 		}
-	}
-
-	if firstEnter && len(children) > 1 && rc <= maxKeys {
-		lastKey = children[len(children)-1].Name
-		if strings.HasPrefix(strings.Join(append(dirs, lastKey), pathSep), prefix) {
-			fromName = lastKey
-			readLimit = maxKeys - rc + 1
-			log.LogDebugf("recursiveScan continue: currentPath(%v) parentId(%v) prefix(%v) marker(%v) lastKey(%v) rc(%v)",
-				currentPath, parentId, prefix, marker, lastKey, rc)
-			goto readDir
+		if prefix != "" && !strings.HasPrefix(lastPath, prefix) {
+			break
 		}
+		fromName = lastKey
+		log.LogDebugf("recursiveScan continue: currentPath(%v) parentId(%v) prefix(%v) marker(%v) lastKey(%v) rc(%v)",
+			currentPath, parentId, prefix, marker, lastKey, rc)
 	}
 
 	return fileInfos, prefixMap, nextMarker, rc, nil
@@ -2433,13 +2446,17 @@ readDir:
 // This method is used to supplement file metadata. Supplement the specified file
 // information with Size, ModifyTIme, Mode, Etag, and MIME type information.
 func (v *Volume) supplyListFileInfo(fileInfos []*FSFileInfo) (err error) {
+	if len(fileInfos) == 0 {
+		return nil
+	}
 	var inodes []uint64
 	for _, fileInfo := range fileInfos {
 		inodes = append(inodes, fileInfo.Inode)
 	}
 
+	metaClient := v.getListMeta()
 	// Get size information in batches, then update to fileInfos
-	inodeInfos := v.mw.BatchInodeGet(inodes)
+	inodeInfos := metaClient.BatchInodeGet(inodes)
 	sort.SliceStable(inodeInfos, func(i, j int) bool {
 		return inodeInfos[i].Inode < inodeInfos[j].Inode
 	})
@@ -2457,7 +2474,7 @@ func (v *Volume) supplyListFileInfo(fileInfos []*FSFileInfo) (err error) {
 
 	// Get MD5 information in batches, then update to fileInfos
 	keys := []string{XAttrKeyOSSETag, XAttrKeyOSSETagDeprecated}
-	xattrs, err := v.mw.BatchGetXAttr(inodes, keys)
+	xattrs, err := metaClient.BatchGetXAttr(inodes, keys)
 	if err != nil {
 		log.LogErrorf("supplyListFileInfo: batch get xattr fail, inodes(%v), err(%v)", inodes, err)
 		return
@@ -2506,7 +2523,7 @@ func (v *Volume) updateETag(inode uint64, size int64, mt time.Time) (etagValue E
 		splittedRanges := SplitFileRange(size, SplitFileRangeBlockSize)
 		etagValue = NewRandomUUIDETagValue(len(splittedRanges), mt)
 	}
-	if err = v.mw.XAttrSet_ll(inode, []byte(XAttrKeyOSSETag), []byte(etagValue.Encode())); err != nil {
+	if err = v.getListMeta().XAttrSet_ll(inode, []byte(XAttrKeyOSSETag), []byte(etagValue.Encode())); err != nil {
 		return
 	}
 	return
