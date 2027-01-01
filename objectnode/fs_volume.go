@@ -127,11 +127,20 @@ type ListFilesV2Result struct {
 	CommonPrefixes []string
 }
 
+type listMeta interface {
+	Lookup_ll(parentID uint64, name string) (inode uint64, mode uint32, err error)
+	ReadDirLimit_ll(parentID uint64, from string, limit uint64) ([]proto.Dentry, error)
+	BatchInodeGet(inodes []uint64) []*proto.InodeInfo
+	BatchGetXAttr(inodes []uint64, keys []string) ([]*proto.XAttrInfo, error)
+	XAttrSet_ll(inode uint64, name, value []byte) error
+}
+
 // Volume is a high-level encapsulation of meta sdk and data sdk methods.
 // A high-level approach that exposes the semantics of object storage to the outside world.
 // Volume escapes high-level object storage semantics to low-level POSIX semantics.
 type Volume struct {
 	mw         *meta.MetaWrapper
+	listMeta   listMeta
 	ec         *stream.ExtentClient
 	mc         *master.MasterClient
 	store      Store // Storage for ACP management
@@ -148,6 +157,13 @@ type Volume struct {
 	closeCh   chan struct{}
 
 	onAsyncTaskError AsyncTaskErrorFunc
+}
+
+func (v *Volume) getListMeta() listMeta {
+	if v.listMeta != nil {
+		return v.listMeta
+	}
+	return v.mw
 }
 
 func (v *Volume) GetOwner() string {
@@ -2240,6 +2256,7 @@ func (v *Volume) findParentId(prefix string) (inode uint64, prefixDirs []string,
 	}
 
 	parentId := proto.RootIno
+	metaClient := v.getListMeta()
 	for index, dir := range dirs {
 
 		// Because lookup can only retrieve dentry whose name exactly matches,
@@ -2248,7 +2265,7 @@ func (v *Volume) findParentId(prefix string) (inode uint64, prefixDirs []string,
 			break
 		}
 
-		curIno, curMode, err := v.mw.Lookup_ll(parentId, dir)
+		curIno, curMode, err := metaClient.Lookup_ll(parentId, dir)
 
 		// If the part except the last part does not match exactly the same dentry, there is
 		// no path matching the path prefix. An ENOENT error is returned to the caller.
@@ -2273,6 +2290,22 @@ func (v *Volume) findParentId(prefix string) (inode uint64, prefixDirs []string,
 	}
 	inode = parentId
 	return
+}
+
+func shouldSkipChildByMarker(child proto.Dentry, path, marker, currentPath, currentMarker string, markerNames []string, dirDepth int) bool {
+	if marker == "" {
+		return false
+	}
+	if !strings.HasPrefix(marker, currentPath) {
+		return path < marker
+	}
+	if child.Name < currentMarker {
+		return true
+	}
+	if !os.FileMode(child.Type).IsDir() {
+		return child.Name == currentMarker && (len(markerNames) > dirDepth+1 || path == marker)
+	}
+	return false
 }
 
 // Recursive scan of the directory starting from the given parentID. Match files and directories
@@ -2310,9 +2343,10 @@ func (v *Volume) recursiveScan(fileInfos []*FSFileInfo, prefixMap PrefixMap, par
 	// Marker in this layer, shall be compared with prefixMarker to
 	// determine which one should be used as the search start point.
 	currentMarker := ""
+	var markerNames []string
 	if marker != "" {
-		markerNames := strings.Split(marker, pathSep)
-		if len(markerNames) > len(dirs) {
+		markerNames = strings.Split(marker, pathSep)
+		if strings.HasPrefix(marker, currentPath) && len(markerNames) > len(dirs) {
 			currentMarker = markerNames[len(dirs)]
 		}
 		if prefixMarker > currentMarker {
@@ -2329,9 +2363,10 @@ func (v *Volume) recursiveScan(fileInfos []*FSFileInfo, prefixMap PrefixMap, par
 	// If got the syscall.ENOENT error when invoke readdir, it means that the above situation has occurred.
 	// At this time, stops process and returns success.
 	var children []proto.Dentry
+	metaClient := v.getListMeta()
 
 readDir:
-	children, err = v.mw.ReadDirLimit_ll(parentId, fromName, readLimit+1) // one more for nextMarker
+	children, err = metaClient.ReadDirLimit_ll(parentId, fromName, readLimit+1) // one more for nextMarker
 	if err != nil && err != syscall.ENOENT {
 		return fileInfos, prefixMap, "", 0, err
 	}
@@ -2355,7 +2390,7 @@ readDir:
 		}
 
 		if marker != "" {
-			if !os.FileMode(child.Type).IsDir() && path < marker {
+			if shouldSkipChildByMarker(child, path, marker, currentPath, currentMarker, markerNames, len(dirs)) {
 				continue
 			}
 			if os.FileMode(child.Type).IsDir() && strings.HasPrefix(marker, path) {
@@ -2433,13 +2468,17 @@ readDir:
 // This method is used to supplement file metadata. Supplement the specified file
 // information with Size, ModifyTIme, Mode, Etag, and MIME type information.
 func (v *Volume) supplyListFileInfo(fileInfos []*FSFileInfo) (err error) {
+	if len(fileInfos) == 0 {
+		return nil
+	}
 	var inodes []uint64
 	for _, fileInfo := range fileInfos {
 		inodes = append(inodes, fileInfo.Inode)
 	}
 
+	metaClient := v.getListMeta()
 	// Get size information in batches, then update to fileInfos
-	inodeInfos := v.mw.BatchInodeGet(inodes)
+	inodeInfos := metaClient.BatchInodeGet(inodes)
 	sort.SliceStable(inodeInfos, func(i, j int) bool {
 		return inodeInfos[i].Inode < inodeInfos[j].Inode
 	})
@@ -2457,7 +2496,7 @@ func (v *Volume) supplyListFileInfo(fileInfos []*FSFileInfo) (err error) {
 
 	// Get MD5 information in batches, then update to fileInfos
 	keys := []string{XAttrKeyOSSETag, XAttrKeyOSSETagDeprecated}
-	xattrs, err := v.mw.BatchGetXAttr(inodes, keys)
+	xattrs, err := metaClient.BatchGetXAttr(inodes, keys)
 	if err != nil {
 		log.LogErrorf("supplyListFileInfo: batch get xattr fail, inodes(%v), err(%v)", inodes, err)
 		return
@@ -2506,7 +2545,7 @@ func (v *Volume) updateETag(inode uint64, size int64, mt time.Time) (etagValue E
 		splittedRanges := SplitFileRange(size, SplitFileRangeBlockSize)
 		etagValue = NewRandomUUIDETagValue(len(splittedRanges), mt)
 	}
-	if err = v.mw.XAttrSet_ll(inode, []byte(XAttrKeyOSSETag), []byte(etagValue.Encode())); err != nil {
+	if err = v.getListMeta().XAttrSet_ll(inode, []byte(XAttrKeyOSSETag), []byte(etagValue.Encode())); err != nil {
 		return
 	}
 	return
