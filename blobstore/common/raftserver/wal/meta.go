@@ -87,6 +87,7 @@ func NewMeta(dir string) (mt *meta, st Snapshot, hs pb.HardState, err error) {
 		info         os.FileInfo
 	)
 
+	created := false
 	for i := 0; i < 2; i++ {
 		files[i], err = os.OpenFile(path.Join(dir, metaFiles[i]), os.O_CREATE|os.O_RDWR, 0o644)
 		if err != nil {
@@ -109,7 +110,14 @@ func NewMeta(dir string) (mt *meta, st Snapshot, hs pb.HardState, err error) {
 			break
 		}
 		if fSize == 0 {
+			created = true
 			mdatas[i].encodeTo(dataRef[i])
+			if err = syncMmap(dataRef[i]); err != nil {
+				break
+			}
+			if err = files[i].Sync(); err != nil {
+				break
+			}
 			continue
 		}
 		var mdata metaData
@@ -122,13 +130,16 @@ func NewMeta(dir string) (mt *meta, st Snapshot, hs pb.HardState, err error) {
 			mdatas[i] = mdata
 		}
 	}
+	if err == nil && created {
+		err = syncDir(dir)
+	}
 	if err != nil {
 		for i := 0; i < 2; i++ {
-			if files[i] != nil {
-				files[i].Close()
-			}
 			if dataRef[i] != nil {
 				syscall.Munmap(dataRef[i])
+			}
+			if files[i] != nil {
+				files[i].Close()
 			}
 		}
 		return nil, st, hs, err
@@ -178,13 +189,20 @@ func (mt *meta) SaveAll(st Snapshot, hs pb.HardState) {
 	mt.mdatas[mt.curIdx].encodeTo(mt.dataRef[mt.curIdx])
 }
 
-func (mt *meta) Sync() error {
-	ptr := (*reflect.SliceHeader)(unsafe.Pointer(&mt.dataRef[mt.curIdx]))
+func syncMmap(data []byte) error {
+	ptr := (*reflect.SliceHeader)(unsafe.Pointer(&data))
 	_, _, err := syscall.Syscall(syscall.SYS_MSYNC, uintptr(ptr.Data), uintptr(ptr.Len), uintptr(syscall.MS_SYNC))
 	if err != 0 {
 		return err
 	}
 	return nil
+}
+
+func (mt *meta) Sync() error {
+	if err := syncMmap(mt.dataRef[mt.curIdx]); err != nil {
+		return err
+	}
+	return mt.files[mt.curIdx].Sync()
 }
 
 func (mt *meta) Close() error {

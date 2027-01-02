@@ -28,6 +28,8 @@ import (
 
 type raftStorage struct {
 	nodeId    uint64
+	sync      bool
+	closed    bool
 	walMu     sync.RWMutex
 	wal       wal.Wal
 	shotter   *snapshotter
@@ -42,6 +44,7 @@ type raftStorage struct {
 func NewRaftStorage(walDir string, sync bool, use_rocksdb bool, nodeId uint64, trashLogReserveNum int, sm StateMachine, shotter *snapshotter) (*raftStorage, error) {
 	rs := &raftStorage{
 		nodeId:  nodeId,
+		sync:    sync,
 		shotter: shotter,
 		members: make(map[uint64]Member),
 		sm:      sm,
@@ -150,9 +153,16 @@ func (s *raftStorage) Snapshot() (pb.Snapshot, error) {
 }
 
 func (s *raftStorage) Save(hs pb.HardState, entries []pb.Entry) error {
+	return s.SaveWithSync(hs, entries, false)
+}
+
+func (s *raftStorage) SaveWithSync(hs pb.HardState, entries []pb.Entry, mustSync bool) error {
 	s.walMu.Lock()
 	defer s.walMu.Unlock()
-	return s.wal.Save(hs, entries)
+	if s.closed {
+		return ErrStopped
+	}
+	return s.wal.SaveWithSync(hs, entries, s.sync || mustSync)
 }
 
 func (s *raftStorage) SetApplied(applied uint64) {
@@ -170,12 +180,18 @@ func (s *raftStorage) Applied() uint64 {
 func (s *raftStorage) Truncate(index uint64) error {
 	s.walMu.Lock()
 	defer s.walMu.Unlock()
+	if s.closed {
+		return ErrStopped
+	}
 	return s.wal.Truncate(index)
 }
 
 func (s *raftStorage) ApplySnapshot(st wal.Snapshot) error {
 	s.walMu.Lock()
 	defer s.walMu.Unlock()
+	if s.closed {
+		return ErrStopped
+	}
 	if err := s.wal.ApplySnapshot(st); err != nil {
 		return err
 	}
@@ -232,5 +248,9 @@ func (s *raftStorage) GetMember(id uint64) (Member, bool) {
 func (s *raftStorage) Close() {
 	s.walMu.Lock()
 	defer s.walMu.Unlock()
+	if s.closed {
+		return
+	}
+	s.closed = true
 	s.wal.Close()
 }

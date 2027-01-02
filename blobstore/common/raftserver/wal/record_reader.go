@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"hash/crc32"
 	"io"
+	"math"
 	"os"
 
 	"github.com/cubefs/cubefs/blobstore/util/bytespool"
@@ -47,6 +48,19 @@ func newRecordReader(f *os.File) *recordReader {
 	}
 }
 
+func (r *recordReader) validateDataLen(offset int64, dataLen uint64) error {
+	if dataLen == 0 || dataLen > math.MaxInt32-4 {
+		return NewLogError(r.filename, offset, "invalid record datalen")
+	}
+	if f, ok := r.sr.(*os.File); ok {
+		info, err := f.Stat()
+		if err == nil && (info.Size() < offset+12 || uint64(info.Size()-offset) < 8+dataLen+4) {
+			return NewLogError(r.filename, offset, "data size unmatch or too small crc")
+		}
+	}
+	return nil
+}
+
 func (r *recordReader) Read() (recStartOffset int64, rec record, err error) {
 	recStartOffset = r.offset
 
@@ -56,6 +70,9 @@ func (r *recordReader) Read() (recStartOffset int64, rec record, err error) {
 		return
 	}
 	rec.dataLen = binary.BigEndian.Uint64(r.typeLenBuf)
+	if err = r.validateDataLen(recStartOffset, rec.dataLen); err != nil {
+		return
+	}
 	// read record and crc
 	crc := crc32.NewIEEE()
 	tr := io.TeeReader(r.br, crc)
@@ -100,6 +117,9 @@ func (r *recordReader) ReadAt(offset int64) (rec record, err error) {
 		return
 	}
 	rec.dataLen = binary.BigEndian.Uint64(r.typeLenBuf)
+	if err = r.validateDataLen(offset, rec.dataLen); err != nil {
+		return
+	}
 
 	// read data and crc
 	data := bytespool.Alloc(int(rec.dataLen) + 4)

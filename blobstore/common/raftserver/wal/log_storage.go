@@ -174,6 +174,7 @@ func (w *fileWal) truncateFront(index uint64) error {
 }
 
 func (w *fileWal) truncateAll(firstIndex uint64) error {
+	_ = w.cache.Close()
 	for _, f := range w.logfiles {
 		if err := w.remove(f); err != nil {
 			return err
@@ -186,7 +187,9 @@ func (w *fileWal) truncateAll(firstIndex uint64) error {
 	if err != nil {
 		return err
 	}
-	w.last.Close()
+	if w.last != nil {
+		w.last.Close()
+	}
 	w.last = lf
 	w.logfiles = append(w.logfiles, lf.Name())
 
@@ -224,7 +227,11 @@ func (w *fileWal) truncateBack(index uint64) error {
 			return err
 		}
 		w.cache.Delete(n)
+		prevLast := w.last
 		w.last = lf
+		if prevLast != nil && prevLast != lf {
+			prevLast.Close()
+		}
 		if err := w.last.OpenWrite(); err != nil {
 			return err
 		}
@@ -309,7 +316,7 @@ func (w *fileWal) locateFile(logindex uint64) (*logFile, error) {
 }
 
 func (w *fileWal) saveEntry(ent *pb.Entry) error {
-	prevIndex := w.lastIndex()
+	prevIndex := w.LastIndex()
 	if prevIndex != 0 {
 		if prevIndex+1 != ent.Index {
 			return fmt.Errorf("append discontinuous log. prev index: %d, current: %d", prevIndex, ent.Index)
