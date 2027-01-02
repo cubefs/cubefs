@@ -143,16 +143,30 @@ func NewRaftServer(cfg *Config) (RaftServer, error) {
 
 		DisableProposalForwarding: cfg.DisableProposalForwarding,
 	}
-	rs.tr = NewTransport(cfg.ListenPort, cfg.ServerTimeoutMin, rs)
 	for _, m := range cfg.Members {
-		rs.addMember(m)
+		rs.store.AddMembers(m)
 	}
-	if hs.Commit < cfg.Applied {
-		cfg.Applied = hs.Commit
+	compacted := firstIndex - 1
+	committed := compacted
+	if !raft.IsEmptyHardState(hs) && hs.Commit > committed {
+		committed = hs.Commit
+	}
+	if cfg.Applied > committed {
+		log.Warnf("clamp applied index from %d to committed %d", cfg.Applied, committed)
+		cfg.Applied = committed
+	}
+	if cfg.Applied < compacted {
+		cfg.Applied = compacted
 	}
 	raftCfg.Applied = cfg.Applied
 	store.SetApplied(cfg.Applied)
 	rs.n = raft.RestartNode(raftCfg)
+	rs.tr = NewTransport(cfg.ListenPort, cfg.ServerTimeoutMin, rs)
+	for _, m := range cfg.Members {
+		if m.NodeID != cfg.NodeId {
+			rs.tr.AddMember(m)
+		}
+	}
 
 	go rs.raftStart()
 	go rs.raftApply()
@@ -436,6 +450,9 @@ func (s *raftServer) applySnapshotFinish(st pb.Snapshot) {
 	log.Infof("node[%d] apply snapshot[meta: %s, name: %s]", s.cfg.NodeId, st.Metadata.String(), string(st.Data))
 	walSnap := wal.Snapshot{Index: st.Metadata.Index, Term: st.Metadata.Term}
 	if err := s.store.ApplySnapshot(walSnap); err != nil {
+		if err == ErrStopped {
+			return
+		}
 		log.Panicf("apply snapshot error: %v", err)
 	}
 }
@@ -526,13 +543,22 @@ func (s *raftServer) raftStart() {
 					return
 				}
 				log.Debugf("waiting apply snapshot finish...")
-				<-ap.snapFinishCh
+				select {
+				case <-ap.snapFinishCh:
+				case <-s.stopc:
+					return
+				}
 				log.Debugf("apply snapshot finish...")
 			}
 
-			err := s.store.Save(rd.HardState, rd.Entries)
-			if err != nil {
-				log.Panicf("save raft entries error: %v", err)
+			if !raft.IsEmptyHardState(rd.HardState) || len(rd.Entries) > 0 || rd.MustSync {
+				err := s.store.SaveWithSync(rd.HardState, rd.Entries, rd.MustSync)
+				if err == ErrStopped {
+					return
+				}
+				if err != nil {
+					log.Panicf("save raft entries error: %v", err)
+				}
 			}
 			ap = apply{}
 			ap.entries = rd.CommittedEntries

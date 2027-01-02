@@ -80,8 +80,41 @@ func OpenRocksdbWal(dir string) (Wal, error) {
 	if wal.lastIndex < wal.st.Index {
 		wal.lastIndex = wal.st.Index
 	}
+	if err = wal.repairHardState(); err != nil {
+		log.Errorf("repair hardstate error: %v", err)
+		return nil, err
+	}
 	log.Infof("load wal success: lastindex=%d hs=%s snapshot=%v", wal.lastIndex, wal.hs.String(), wal.st)
 	return wal, nil
+}
+
+func (w *rocksdbWal) repairHardState() error {
+	hs := w.hs
+	needSave := false
+	if hs.Commit > w.lastIndex {
+		log.Warnf("fix abnormal hardState commit, firstIndex: %d, lastIndex: %d, hardState: %v", w.FirstIndex(), w.lastIndex, hs)
+		hs.Commit = w.lastIndex
+		needSave = true
+	} else if !raft.IsEmptyHardState(hs) && hs.Commit < w.st.Index {
+		log.Warnf("fix stale hardState commit below snapshot index, snapIndex: %d, hardState: %v", w.st.Index, hs)
+		hs.Commit = w.st.Index
+		needSave = true
+	}
+	if !needSave {
+		return nil
+	}
+	val, err := hs.Marshal()
+	if err != nil {
+		return err
+	}
+	wo := gorocksdb.NewDefaultWriteOptions()
+	wo.SetSync(true)
+	defer wo.Destroy()
+	if err = w.db.Put(wo, hardStateKey(), val); err != nil {
+		return err
+	}
+	w.hs = hs
+	return nil
 }
 
 func (w *rocksdbWal) loadHardState() error {
@@ -218,8 +251,13 @@ func (w *rocksdbWal) LastIndex() uint64 {
 }
 
 func (w *rocksdbWal) Save(hs pb.HardState, entries []pb.Entry) error {
+	return w.SaveWithSync(hs, entries, false)
+}
+
+func (w *rocksdbWal) SaveWithSync(hs pb.HardState, entries []pb.Entry, mustSync bool) error {
 	wb := gorocksdb.NewWriteBatch()
 	wo := gorocksdb.NewDefaultWriteOptions()
+	wo.SetSync(mustSync)
 	defer func() {
 		wb.Destroy()
 		wo.Destroy()
@@ -281,6 +319,7 @@ func (w *rocksdbWal) Truncate(index uint64) error {
 	}
 	wb := gorocksdb.NewWriteBatch()
 	wo := gorocksdb.NewDefaultWriteOptions()
+	wo.SetSync(true)
 	defer func() {
 		wb.Destroy()
 		wo.Destroy()
@@ -298,12 +337,15 @@ func (w *rocksdbWal) Truncate(index uint64) error {
 }
 
 func (w *rocksdbWal) ApplySnapshot(st Snapshot) error {
-	hs := pb.HardState{
-		Commit: st.Index,
-		Term:   st.Term,
+	hs := w.hs
+	hs.Commit = st.Index
+	if st.Term > hs.Term {
+		hs.Term = st.Term
+		hs.Vote = 0
 	}
 	wb := gorocksdb.NewWriteBatch()
 	wo := gorocksdb.NewDefaultWriteOptions()
+	wo.SetSync(true)
 	defer func() {
 		wb.Destroy()
 		wo.Destroy()

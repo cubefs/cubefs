@@ -37,6 +37,7 @@ type Wal interface {
 	FirstIndex() uint64
 	LastIndex() uint64
 	Save(hs pb.HardState, entries []pb.Entry) error
+	SaveWithSync(hs pb.HardState, entries []pb.Entry, mustSync bool) error
 	Truncate(index uint64) error
 	ApplySnapshot(st Snapshot) error
 	Close()
@@ -95,12 +96,33 @@ func OpenWal(dir string, sync bool, trashLogReserveNum int) (Wal, error) {
 
 	err = w.reload(st.Index + 1)
 	if err != nil {
+		w.mt.Close()
 		return nil, err
 	}
-	// fix abnormal hardState commit
+	if w.st.Index > 0 && w.lastIndex() != 0 && w.lastIndex() < w.st.Index {
+		log.Warnf("clean stale pre-snapshot log files, snapIndex: %d, recovered lastIndex: %d", w.st.Index, w.lastIndex())
+		if err = w.truncateAll(w.st.Index + 1); err != nil {
+			w.Close()
+			return nil, err
+		}
+	}
+	// fix abnormal hardState commit and persist repaired metadata before serving
 	if w.hs.Commit > w.LastIndex() {
 		log.Warnf("fix abnormal hardState commit, firstIndex: %d, lastIndex: %d, hardState: %v", w.FirstIndex(), w.LastIndex(), w.hs)
-		w.hs.Commit = w.LastIndex()
+		hs = w.hs
+		hs.Commit = w.LastIndex()
+		if err = w.saveHardState(hs, true); err != nil {
+			w.Close()
+			return nil, err
+		}
+	} else if !raft.IsEmptyHardState(w.hs) && w.hs.Commit < w.st.Index {
+		log.Warnf("fix stale hardState commit below snapshot index, snapIndex: %d, hardState: %v", w.st.Index, w.hs)
+		hs = w.hs
+		hs.Commit = w.st.Index
+		if err = w.saveHardState(hs, true); err != nil {
+			w.Close()
+			return nil, err
+		}
 	}
 
 	go w.run()
@@ -143,19 +165,40 @@ func (w *fileWal) LastIndex() uint64 {
 }
 
 func (w *fileWal) Save(hs pb.HardState, entries []pb.Entry) error {
-	if !raft.IsEmptyHardState(hs) {
-		w.mt.SaveHardState(hs)
-		w.hs = hs
-	}
+	return w.SaveWithSync(hs, entries, false)
+}
 
+func (w *fileWal) SaveWithSync(hs pb.HardState, entries []pb.Entry, mustSync bool) error {
+	shouldSync := w.sync || mustSync
+
+	// Persist and sync log entries before updating HardState so Commit/Term/Vote never outrun durable logs.
 	if len(entries) > 0 {
 		if err := w.saveEntries(entries); err != nil {
 			return err
 		}
-		if w.sync {
-			return w.Sync()
+		if shouldSync {
+			if err := w.Sync(); err != nil {
+				return err
+			}
 		}
 	}
+
+	if !raft.IsEmptyHardState(hs) {
+		if err := w.saveHardState(hs, shouldSync); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *fileWal) saveHardState(hs pb.HardState, sync bool) error {
+	w.mt.SaveHardState(hs)
+	if sync {
+		if err := w.mt.Sync(); err != nil {
+			return err
+		}
+	}
+	w.hs = hs
 	return nil
 }
 
@@ -188,15 +231,18 @@ func (w *fileWal) Truncate(index uint64) error {
 }
 
 func (w *fileWal) ApplySnapshot(st Snapshot) error {
-	w.st = st
-	w.hs = pb.HardState{
-		Commit: st.Index,
-		Term:   st.Term,
+	hs := w.hs
+	hs.Commit = st.Index
+	if st.Term > hs.Term {
+		hs.Term = st.Term
+		hs.Vote = 0
 	}
-	w.mt.SaveAll(st, w.hs)
+	w.mt.SaveAll(st, hs)
 	if err := w.mt.Sync(); err != nil {
 		return err
 	}
+	w.st = st
+	w.hs = hs
 
 	if err := w.truncateAll(w.st.Index + 1); err != nil {
 		return err

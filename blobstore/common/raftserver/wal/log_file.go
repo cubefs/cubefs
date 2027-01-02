@@ -52,15 +52,25 @@ func openLogFile(dir string, name logName, isLastOne bool) (*logFile, error) {
 			return nil, err
 		}
 	} else {
+		info, statErr := f.Stat()
 		toffset, err := lf.recoverIndex()
 		if err != nil {
+			f.Close()
 			return nil, err
 		}
 		if err = lf.OpenWrite(); err != nil {
+			f.Close()
 			return nil, err
 		}
 		if err := lf.w.Truncate(toffset); err != nil {
+			f.Close()
 			return nil, err
+		}
+		if statErr == nil && info.Size() > toffset {
+			if err := f.Sync(); err != nil {
+				f.Close()
+				return nil, err
+			}
 		}
 	}
 
